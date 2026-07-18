@@ -1,0 +1,12 @@
+# Migration/backup artifacts produced on-router (never committed)
+*.premigrate.*
+*.orig.*
+*.bak
+status.json
+
+# Private design notes
+PLAN-ADDON.md
+
+# Editor / OS noise
+.DS_Store
+*.swp

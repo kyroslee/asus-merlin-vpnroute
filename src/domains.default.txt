@@ -1,0 +1,45 @@
+# === OpenAI / ChatGPT ===
+openai.com
+chatgpt.com
+chat.openai.com
+ab.chatgpt.com
+api.openai.com
+platform.openai.com
+cdn.oaistatic.com
+oaistatic.com
+persistent.oaistatic.com
+oaiusercontent.com
+files.oaiusercontent.com
+videos.oaiusercontent.com
+ios.chat.openai.com
+
+# === OpenAI Login / Verification (iOS App required) ===
+auth.openai.com
+auth0.openai.com
+openai.auth0.com
+client-api.arkoselabs.com
+openai-api.arkoselabs.com
+tcr9i.chat.openai.com
+
+# === Feature flag ===
+api.statsig.com
+events.statsigapi.net
+featuregates.org
+featureassets.org
+launchdarkly.com
+
+# === Others ===
+ai.com
+chatgpt.livekit.cloud
+host.livekit.cloud
+turn.livekit.cloud
+
+# === Anthropic / Claude ===
+anthropic.com
+api.anthropic.com
+console.anthropic.com
+claude.ai
+claudeusercontent.com
+platform.claude.com
+downloads.claude.ai
+bridge.claudeusercontent.com

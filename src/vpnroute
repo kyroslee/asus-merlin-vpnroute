@@ -1,0 +1,113 @@
+#!/bin/sh
+###############################################################################
+# vpnroute - main dispatcher for the vpnroute Merlin addon
+#
+# Installed to /jffs/addons/vpnroute/vpnroute. Thin router that delegates to
+# control.sh (engine control) and mount-ui.sh (WebUI page).
+#
+# M2-M3 wired: apply | enable | disable | status | webui
+# M4 wired: service_event (WebUI Apply -> notify_rc restart_vpnroute)
+# M5 wired: boot | reapply | hooks-install | hooks-remove (persistence hooks)
+# M6 wired: install | uninstall | update | rollback (delegated to install.sh)
+###############################################################################
+
+ADDON_DIR=/jffs/addons/vpnroute
+CONTROL="$ADDON_DIR/control.sh"
+MOUNT_UI="$ADDON_DIR/mount-ui.sh"
+HOOKS="$ADDON_DIR/hooks.sh"
+INSTALL="$ADDON_DIR/install.sh"
+CONF="$ADDON_DIR/vpnroute.conf"
+
+case "$1" in
+    apply|enable|disable|status|reapply)
+        sh "$CONTROL" "$@"
+        ;;
+    service_event)
+        # Forwarded from /jffs/scripts/service-event: $2=TYPE $3=EVENT.
+        # The WebUI Apply posts action_script=restart_vpnroute -> notify_rc fires
+        # service-event with EVENT=vpnroute; re-apply so the freshly persisted
+        # custom_settings take effect.
+        if [ "$3" = "vpnroute" ]; then
+            sh "$CONTROL" apply
+        fi
+        ;;
+    boot)
+        # Called from /jffs/scripts/services-start at boot: re-apply routing and
+        # remount the WebUI page (which lives in volatile /www, cleared on reboot).
+        # NOTE: the VPN client is usually NOT connected yet at this point, so the
+        # engine will bail; routing is actually laid later by the ovpn-event hook
+        # when the interface comes UP.
+        sh "$CONTROL" apply
+        sh "$MOUNT_UI" mount
+        ;;
+    ovpn-event)
+        # Called from /jffs/scripts/openvpn-event on every OpenVPN state change.
+        # OpenVPN sets $dev (interface) and $script_type (up/down) in the env. When
+        # our VPN client - or one of the source interfaces - comes UP, (re)lay the
+        # routing. This is what starts routing after a reboot: services-start runs
+        # before the VPN client connects, so the "up" event here is the real
+        # trigger. Also covers automatic recovery after a VPN reconnect.
+        case "$script_type" in
+            up|route-up) ;;
+            *) exit 0 ;;
+        esac
+        [ -f "$CONF" ] || exit 0
+        # shellcheck disable=SC1090
+        . "$CONF"
+        for _i in "$VPN_IF" $SRC_INTERFACES; do
+            if [ "$dev" = "$_i" ]; then
+                sh "$CONTROL" reapply
+                break
+            fi
+        done
+        ;;
+    webui)
+        sh "$MOUNT_UI" mount
+        ;;
+    unwebui)
+        sh "$MOUNT_UI" unmount
+        ;;
+    hooks-install)
+        sh "$HOOKS" install all
+        ;;
+    hooks-remove)
+        sh "$HOOKS" remove all
+        ;;
+    hooks-migrate)
+        sh "$HOOKS" migrate
+        ;;
+    install|update)
+        # Re-run/update from an already-installed tree (fresh installs run
+        # install.sh directly from the staged dir). Pass through an optional SRC.
+        sh "$INSTALL" "$@"
+        ;;
+    uninstall)
+        # Optional 2nd arg 'purge' also removes settings + domains.txt.
+        sh "$INSTALL" "$@"
+        ;;
+    rollback)
+        sh "$INSTALL" rollback
+        ;;
+    *)
+        cat >&2 <<EOF
+Usage: vpnroute <command>
+
+  apply          Regenerate config from settings and (re)apply routing
+  reapply        Re-lay engine rules only (after a firewall flush)
+  enable         Enable routing and apply
+  disable        Disable routing (tear down rules)
+  status         Print current status as JSON
+  webui          Mount the WebUI page
+  unwebui        Unmount the WebUI page
+  boot           Boot bootstrap: apply + mount WebUI (from services-start)
+  hooks-install  Install persistence hooks (services-start, firewall-start, openvpn-event)
+  hooks-remove   Remove persistence hooks
+  hooks-migrate  Remove legacy hand-wired vpnroute lines superseded by the hooks
+  update [SRC]   Backup + re-copy addon files, keep settings/domains
+  uninstall [purge]  Remove addon (purge also deletes settings + domains.txt)
+  rollback       Restore the most recent pre-update backup
+  install [SRC]  (re)install from a staged source directory
+EOF
+        exit 1
+        ;;
+esac
