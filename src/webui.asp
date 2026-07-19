@@ -1,16 +1,21 @@
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml">
 <!--
-  webui.asp - Domain VPN Routing (editable page, milestone M4)
+  webui.asp - Domain VPN Routing (multi-tunnel, editable page)
 
-  Reads settings via <% get_custom_settings(); %>, lets the user edit the 7 GUI
-  scalars + the domain list, and applies them through the official Addons flow:
+  Reads settings via <% get_custom_settings(); %>, lets the user pick which
+  tunnel slots (tun11-tun15 / wgc1-wgc5) are enabled and edit each one's own
+  domain list, and applies them through the official Addons flow:
   amng_custom (JSON) -> start_apply.htm -> notify_rc restart_vpnroute ->
   /jffs/scripts/service-event -> vpnroute service_event -> control.sh apply.
 
-  The domain textarea uses an OPTIMISTIC LOCK: it submits the md5 of domains.txt
-  it started from; control.sh refuses to overwrite if the file changed underneath
-  (SSH edit) and flags a conflict the page shows.
+  Each tunnel's ipset / routing table / fwmark / mangle chain is derived by
+  the backend (slots.sh) from its fixed slot position - nothing tunnel-specific
+  beyond "enabled" + "domain list" is configurable here.
+
+  Each tunnel's domain textarea uses an OPTIMISTIC LOCK: it submits the md5 of
+  domains-<iface>.txt it started from; control.sh refuses to overwrite if the
+  file changed underneath (SSH edit) and flags a conflict the page shows.
 
   The page is copied verbatim to /www/user/userX.asp; it resolves its own
   filename at runtime in JS (no server-side substitution -> md5 idempotency).
@@ -44,10 +49,18 @@
 .vr-muted   { color: #a0a0a0; }
 .vr-pre     { white-space: pre-wrap; font-family: monospace; }
 .vr-input   { width: 200px; }
-.vr-textarea{ width: 96%; height: 220px; font-family: monospace; font-size: 12px;
+.vr-textarea{ width: 96%; height: 200px; font-family: monospace; font-size: 12px;
               white-space: pre; overflow: auto; }
 .vr-warn    { color: #ffd35c; background: #5a4a1a; border: 1px solid #b8912f;
               padding: 8px 10px; margin: 8px 0; border-radius: 3px; }
+.vr-tabstrip  { margin: 6px 0 0 0; }
+.vr-tab       { display: inline-block; padding: 6px 12px; margin: 0 4px 0 0;
+                border: 1px solid #6b8fa3; border-bottom: none; cursor: pointer;
+                background: #2f3a3e; color: #ddd; border-radius: 4px 4px 0 0;
+                font-family: monospace; }
+.vr-tab-active{ background: #4D595D; font-weight: bold; }
+.vr-tab-on    { color: #93e04d; }
+.vr-tabpanel  { border: 1px solid #6b8fa3; padding: 10px; margin-bottom: 10px; }
 </style>
 <script>
 // Settings snapshot from the addon store (all addons' keys). We modify only our
@@ -62,8 +75,12 @@ var custom_settings = <% get_custom_settings(); %>;
 var current_page = window.location.pathname.split('/').pop();
 var next_page = current_page;
 
-var domainsBaseMd5 = "";   // optimistic-lock baseline (md5 of domains.txt at load)
-var domainsLoaded  = false;
+// The 10 tunnel slots. Their routing resources (ipset/table/fwmark/chain) are
+// fully derived server-side (slots.sh) from this same fixed order - the page
+// only ever exposes "enabled" + "domain list" per slot.
+var SLOTS = ["tun11","tun12","tun13","tun14","tun15","wgc1","wgc2","wgc3","wgc4","wgc5"];
+var slotState = {};   // per iface: { loaded: bool, baseMd5: "" }  (optimistic lock)
+var activeTab = SLOTS[0];
 
 // Read a vpnroute_* setting with a default when unset/empty.
 function gv(key, def) {
@@ -76,48 +93,95 @@ function b64EncodeUnicode(str) {
     return btoa(unescape(encodeURIComponent(str)));
 }
 
+function buildTabs() {
+    var strip = document.getElementById('vr_tabstrip');
+    var panels = document.getElementById('vr_tabpanels');
+    strip.innerHTML = '';
+    panels.innerHTML = '';
+    SLOTS.forEach(function(s) {
+        slotState[s] = { loaded: false, baseMd5: "" };
+
+        var btn = document.createElement('span');
+        btn.id = 'tabbtn_' + s;
+        btn.className = 'vr-tab';
+        btn.textContent = s;
+        btn.onclick = (function(iface) { return function() { selectTab(iface); }; })(s);
+        strip.appendChild(btn);
+
+        var panel = document.createElement('div');
+        panel.id = 'tabpanel_' + s;
+        panel.className = 'vr-tabpanel';
+        panel.style.display = 'none';
+        panel.innerHTML =
+            '<label><input type="checkbox" id="vr_enabled_' + s + '"/> Enabled</label>' +
+            '<span class="vr-muted" style="margin-left:16px;">Link: <span id="vr_up_' + s + '">-</span></span>' +
+            '<span class="vr-muted" style="margin-left:16px;">IPs collected: <span id="vr_count_' + s + '">-</span></span>' +
+            '<span class="vr-muted" style="margin-left:16px;">Last refresh: <span id="vr_last_' + s + '">-</span></span>' +
+            '<div id="vr_conflict_' + s + '" class="vr-warn" style="display:none;">' +
+            '&#9888; domains-' + s + '.txt was changed outside the WebUI since this tab loaded, so ' +
+            'your last edit was <b>not</b> saved. Re-open this tab to reload the current list, then re-apply.</div>' +
+            '<div class="vr-muted" style="margin:8px 0 4px 0;">one domain per line; lines starting with # are comments</div>' +
+            '<textarea id="vr_in_domains_' + s + '" class="vr-textarea" spellcheck="false" autocorrect="off" autocapitalize="off" wrap="off"></textarea>';
+        panels.appendChild(panel);
+    });
+}
+
+function selectTab(iface) {
+    activeTab = iface;
+    SLOTS.forEach(function(s) {
+        var btn = document.getElementById('tabbtn_' + s);
+        var panel = document.getElementById('tabpanel_' + s);
+        if (s === iface) { btn.classList.add('vr-tab-active'); panel.style.display = ''; }
+        else { btn.classList.remove('vr-tab-active'); panel.style.display = 'none'; }
+    });
+    if (!slotState[iface].loaded) loadDomains(iface);
+}
+
 function initial() {
     document.form.current_page.value = current_page;
     document.form.next_page.value = current_page;
     show_menu();
 
     document.getElementById('vr_in_enabled').value = gv('vpnroute_enabled', '1');
-    document.getElementById('vr_in_vpnif').value   = gv('vpnroute_vpnif', 'tun12');
     // srcif is stored comma-separated (get_custom_settings truncates at spaces);
     // show it space-separated for readability.
     document.getElementById('vr_in_srcif').value   = gv('vpnroute_srcif', 'br0').replace(/,/g, ' ');
     document.getElementById('vr_in_refresh').value = gv('vpnroute_refreshmin', '3');
-    document.getElementById('vr_in_tableid').value = gv('vpnroute_tableid', '300');
-    document.getElementById('vr_in_fwmark').value  = gv('vpnroute_fwmark', '0x55');
     document.getElementById('vr_in_dns').value     = gv('vpnroute_dns_server', '127.0.0.1');
 
-    loadDomains();
+    buildTabs();
+    SLOTS.forEach(function(s) {
+        document.getElementById('vr_enabled_' + s).checked = (gv('vpnroute_' + s + '_enabled', '0') == '1');
+    });
+    selectTab(activeTab);
+
     refreshStatus();
     setInterval(refreshStatus, 5000);
 }
 
-// Load the domain list ONCE (its own fetch, not the 5s loop) so the refresh never
-// clobbers in-progress edits. Served as JSON with a base64 payload because ASUS
-// httpd redirects .txt requests to a login page; .json is served fine. The md5
-// loaded here is the optimistic-lock baseline sent back on Apply.
-function loadDomains() {
+// Load one tunnel's domain list ONCE per tab-open (its own fetch, not the 5s
+// loop) so the refresh never clobbers in-progress edits. Served as JSON with a
+// base64 payload because ASUS httpd redirects .txt requests to a login page;
+// .json is served fine. The md5 loaded here is the optimistic-lock baseline
+// sent back on Apply.
+function loadDomains(iface) {
     $.ajax({
-        url: '/user/vpnroute_domains.json?t=' + new Date().getTime(),
+        url: '/user/vpnroute_domains_' + iface + '.json?t=' + new Date().getTime(),
         dataType: 'json',
         cache: false,
         success: function(d) {
             try {
-                document.getElementById('vr_in_domains').value =
+                document.getElementById('vr_in_domains_' + iface).value =
                     d.b64 ? decodeURIComponent(escape(atob(d.b64))) : '';
             } catch (e) {
-                document.getElementById('vr_in_domains').value = '# failed to decode domain list';
+                document.getElementById('vr_in_domains_' + iface).value = '# failed to decode domain list';
             }
-            if (d.md5) domainsBaseMd5 = d.md5;
-            domainsLoaded = true;
+            if (d.md5) slotState[iface].baseMd5 = d.md5;
+            slotState[iface].loaded = true;
         },
         error: function() {
-            document.getElementById('vr_in_domains').value =
-                '# domain list not published yet - click Apply once to publish it.';
+            document.getElementById('vr_in_domains_' + iface).value =
+                '# domain list not published yet - enable this tunnel and click Apply once to publish it.';
         }
     });
 }
@@ -146,37 +210,43 @@ function yn(v, goodText, badText) {
 function render(d) {
     document.getElementById('vr_conn').innerHTML = '';
     document.getElementById('vr_enabled').innerHTML = yn(d.enabled == 1, 'Enabled', 'Disabled');
-    document.getElementById('vr_vpnif').innerHTML   =
-        (d.vpnif || '-') + ' ' + yn(d.vpnif_up, '(UP)', '(down)');
-    document.getElementById('vr_ipcount').innerHTML =
-        (d.ipset_count > 0)
-            ? '<span class="vr-ok">' + d.ipset_count + '</span>'
-            : '<span class="vr-bad">0</span>';
     document.getElementById('vr_cron').innerHTML = yn(d.cron_present, 'Present', 'Missing');
-    document.getElementById('vr_last').innerHTML =
-        d.last_update || '<span class="vr-muted">never</span>';
     document.getElementById('vr_version').innerHTML = d.version || '-';
 
-    // Show/clear the de-sync conflict banner.
-    document.getElementById('vr_conflict').style.display =
-        (d.domains_conflict == 1) ? '' : 'none';
+    var slots = d.slots || [];
+    var activeParts = [];
+    slots.forEach(function(sl) {
+        var s = sl.iface;
+        var elUp = document.getElementById('vr_up_' + s);
+        if (elUp) elUp.innerHTML = yn(sl.up, 'UP', 'down');
+        var elCount = document.getElementById('vr_count_' + s);
+        if (elCount) elCount.innerHTML = (sl.ipset_count > 0)
+            ? '<span class="vr-ok">' + sl.ipset_count + '</span>'
+            : '<span class="vr-bad">0</span>';
+        var elLast = document.getElementById('vr_last_' + s);
+        if (elLast) elLast.innerHTML = sl.last_update || '<span class="vr-muted">never</span>';
+        var elConflict = document.getElementById('vr_conflict_' + s);
+        if (elConflict) elConflict.style.display = (sl.conflict == 1) ? '' : 'none';
+
+        var tabbtn = document.getElementById('tabbtn_' + s);
+        if (tabbtn) {
+            if (sl.enabled == 1) tabbtn.classList.add('vr-tab-on');
+            else tabbtn.classList.remove('vr-tab-on');
+        }
+        if (sl.enabled == 1) {
+            activeParts.push(s + ' (' + (sl.up ? 'UP' : 'down') + ', ' + sl.ipset_count + ' IPs)');
+        }
+    });
+    document.getElementById('vr_active_summary').innerHTML =
+        activeParts.length ? activeParts.join(', ') : '<span class="vr-muted">none enabled</span>';
 }
 
 function validateForm() {
-    var vpnif = document.getElementById('vr_in_vpnif').value;
-    if (!/^[A-Za-z0-9._-]+$/.test(vpnif)) { alert('Invalid VPN interface name (e.g. tun12).'); return false; }
-
     var srcif = document.getElementById('vr_in_srcif').value;
     if (!/^[A-Za-z0-9._, -]+$/.test(srcif)) { alert('Invalid source interface(s), e.g. "br0 tun22".'); return false; }
 
     var rm = document.getElementById('vr_in_refresh').value;
     if (!/^\d+$/.test(rm) || (rm * 1) < 1 || (rm * 1) > 59) { alert('Refresh interval must be 1-59 minutes.'); return false; }
-
-    var tid = document.getElementById('vr_in_tableid').value;
-    if (!/^\d+$/.test(tid)) { alert('Routing table ID must be numeric.'); return false; }
-
-    var fw = document.getElementById('vr_in_fwmark').value;
-    if (!/^(0x[0-9A-Fa-f]+|\d+)$/.test(fw)) { alert('Firewall mark must be hex (0x..) or decimal.'); return false; }
 
     var dns = document.getElementById('vr_in_dns').value;
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(dns)) { alert('DNS server must be an IPv4 address.'); return false; }
@@ -189,28 +259,30 @@ function applySettings() {
 
     // Modify only our keys; keep every other addon's key intact.
     custom_settings.vpnroute_enabled    = document.getElementById('vr_in_enabled').value;
-    custom_settings.vpnroute_vpnif      = document.getElementById('vr_in_vpnif').value;
     // Store srcif comma-separated with no spaces: the firmware's get_custom_settings()
     // truncates space-containing values at the first space on read-back, which would
     // silently drop every interface after the first.
     custom_settings.vpnroute_srcif      =
         document.getElementById('vr_in_srcif').value.trim().replace(/[,\s]+/g, ',');
     custom_settings.vpnroute_refreshmin = document.getElementById('vr_in_refresh').value;
-    custom_settings.vpnroute_tableid    = document.getElementById('vr_in_tableid').value;
-    custom_settings.vpnroute_fwmark     = document.getElementById('vr_in_fwmark').value;
     custom_settings.vpnroute_dns_server = document.getElementById('vr_in_dns').value;
 
-    // Domain list: base64 blob + the md5 we started from (optimistic lock).
-    // Only submit the list if it actually loaded, so a failed fetch can never
-    // overwrite domains.txt with placeholder/error text (empty b64 = no edit).
-    if (domainsLoaded) {
-        custom_settings.vpnroute_domains_b64      =
-            b64EncodeUnicode(document.getElementById('vr_in_domains').value);
-        custom_settings.vpnroute_domains_base_md5 = domainsBaseMd5;
-    } else {
-        custom_settings.vpnroute_domains_b64      = "";
-        custom_settings.vpnroute_domains_base_md5 = "";
-    }
+    SLOTS.forEach(function(s) {
+        custom_settings['vpnroute_' + s + '_enabled'] =
+            document.getElementById('vr_enabled_' + s).checked ? '1' : '0';
+
+        // Domain list: base64 blob + the md5 we started from (optimistic lock).
+        // Only submit a tab's list if it actually loaded, so a failed fetch can
+        // never overwrite domains-<iface>.txt with placeholder/error text.
+        if (slotState[s].loaded) {
+            custom_settings['vpnroute_domains_' + s + '_b64']      =
+                b64EncodeUnicode(document.getElementById('vr_in_domains_' + s).value);
+            custom_settings['vpnroute_domains_' + s + '_base_md5'] = slotState[s].baseMd5;
+        } else {
+            custom_settings['vpnroute_domains_' + s + '_b64']      = "";
+            custom_settings['vpnroute_domains_' + s + '_base_md5'] = "";
+        }
+    });
 
     document.getElementById('amng_custom').value = JSON.stringify(custom_settings);
     document.form.action_mode.value   = 'apply';
@@ -219,7 +291,7 @@ function applySettings() {
 
     if (typeof showLoading == 'function') showLoading(10);
     document.form.submit();
-    // Reload after the wait to refresh status + reset the lock baseline.
+    // Reload after the wait to refresh status + reset the lock baselines.
     setTimeout(function() { location.reload(); }, 12000);
 }
 </script>
@@ -264,9 +336,10 @@ function applySettings() {
                   <div class="formfonttitle">Domain VPN Routing</div>
                   <div style="margin:10px 0 10px 5px;" class="splitLine"></div>
                   <div class="formfontdesc">
-                    Route only selected domains (e.g. ChatGPT / Claude) through a VPN client,
-                    while all other traffic keeps its normal connection. Edit the settings and
-                    domain list below, then click <b>Apply</b>.
+                    Route selected domains (e.g. ChatGPT / Claude) through a chosen VPN client,
+                    while all other traffic keeps its normal connection. Up to 10 tunnels
+                    (tun11-tun15, wgc1-wgc5) can each carry their own independent domain list
+                    at the same time. Edit the settings and tunnels below, then click <b>Apply</b>.
                   </div>
 
                   <!-- Live status (read-only) -->
@@ -275,15 +348,15 @@ function applySettings() {
                   <table width="99%" border="1" align="center" cellpadding="4" cellspacing="0"
                          bordercolor="#6b8fa3" class="FormTable vr-status-table">
                     <tr><th width="40%">Routing</th><td id="vr_enabled">-</td></tr>
-                    <tr><th>VPN client</th><td id="vr_vpnif">-</td></tr>
-                    <tr><th>IPs collected</th><td id="vr_ipcount">-</td></tr>
+                    <tr><th>Active tunnels</th><td id="vr_active_summary">-</td></tr>
                     <tr><th>Cron (auto refresh)</th><td id="vr_cron">-</td></tr>
-                    <tr><th>Last refresh</th><td id="vr_last">-</td></tr>
                     <tr><th>Addon version</th><td id="vr_version">-</td></tr>
                   </table>
 
-                  <!-- Editable settings -->
-                  <div class="formfontdesc" style="margin-top:14px;"><b>Settings</b></div>
+                  <!-- Editable settings (shared across every tunnel) -->
+                  <div class="formfontdesc" style="margin-top:14px;"><b>Settings</b>
+                    <span class="vr-muted">shared by every tunnel below</span>
+                  </div>
                   <table width="99%" border="1" align="center" cellpadding="4" cellspacing="0"
                          bordercolor="#6b8fa3" class="FormTable vr-status-table">
                     <tr>
@@ -294,11 +367,6 @@ function applySettings() {
                           <option value="0">Disabled</option>
                         </select>
                       </td>
-                    </tr>
-                    <tr>
-                      <th>VPN client interface</th>
-                      <td><input type="text" id="vr_in_vpnif" class="input_15_table vr-input" maxlength="16" autocorrect="off" autocapitalize="off"/>
-                          <span class="vr-muted">e.g. tun12 (OpenVPN) / wgc1 (WireGuard)</span></td>
                     </tr>
                     <tr>
                       <th>Source interface(s)</th>
@@ -314,26 +382,14 @@ function applySettings() {
                       <td><input type="text" id="vr_in_dns" class="input_15_table vr-input" maxlength="15"/>
                           <span class="vr-muted">resolver used to collect IPs (default 127.0.0.1)</span></td>
                     </tr>
-                    <tr>
-                      <th>Routing table ID <span class="vr-muted">(advanced)</span></th>
-                      <td><input type="text" id="vr_in_tableid" class="input_6_table" maxlength="5"/></td>
-                    </tr>
-                    <tr>
-                      <th>Firewall mark <span class="vr-muted">(advanced)</span></th>
-                      <td><input type="text" id="vr_in_fwmark" class="input_12_table" maxlength="12"/> <span class="vr-muted">hex, e.g. 0x55</span></td>
-                    </tr>
                   </table>
 
-                  <!-- Domain list editor -->
-                  <div class="formfontdesc" style="margin-top:14px;"><b>Domain list</b>
-                    <span class="vr-muted">one domain per line; lines starting with # are comments</span>
+                  <!-- Per-tunnel enable + domain list editor -->
+                  <div class="formfontdesc" style="margin-top:14px;"><b>Tunnels</b>
+                    <span class="vr-muted">each tunnel's routing table / firewall mark / mangle chain is set up automatically</span>
                   </div>
-                  <div id="vr_conflict" class="vr-warn" style="display:none;">
-                    &#9888; domains.txt was changed outside the WebUI since this page loaded, so
-                    your last edit was <b>not</b> saved. Reload the page to see the current list,
-                    then re-apply your changes.
-                  </div>
-                  <textarea id="vr_in_domains" class="vr-textarea" spellcheck="false" autocorrect="off" autocapitalize="off" wrap="off"></textarea>
+                  <div id="vr_tabstrip" class="vr-tabstrip"></div>
+                  <div id="vr_tabpanels"></div>
 
                   <!-- Apply -->
                   <div style="margin-top:14px; text-align:center;">

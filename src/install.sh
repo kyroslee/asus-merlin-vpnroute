@@ -1,30 +1,30 @@
 #!/bin/sh
 ###############################################################################
-# install.sh - install / uninstall / update / rollback for the vpnroute addon (M6)
-#
-# STATUS: NOT YET TESTED ON THE ROUTER (written offline; verify on deploy).
+# install.sh - install / uninstall / update / rollback for the vpnroute addon
+# (multi-tunnel)
 #
 # Local-directory based (no network download): a fresh install copies the addon
 # files from a staged source directory into /jffs/addons/vpnroute, seeds defaults,
-# installs the persistence hooks, migrates any legacy hand-wired lines, mounts the
-# WebUI and applies routing. Once installed, the `vpnroute` dispatcher delegates
-# uninstall/update/rollback back here.
+# installs the persistence hooks, migrates any legacy hand-wired lines and any
+# legacy single-tunnel domains.txt, mounts the WebUI and applies routing. Once
+# installed, the `vpnroute` dispatcher delegates uninstall/update/rollback back
+# here.
 #
 # Usage:
 #   sh install.sh install   [SRC_DIR]   # SRC_DIR defaults to this script's dir
 #   sh install.sh update    [SRC_DIR]   # backup, re-copy code, keep domains/settings
-#   sh install.sh uninstall [purge]     # 'purge' also removes settings + domains.txt
+#   sh install.sh uninstall [purge]     # 'purge' also removes settings + domains-*.txt
 #   sh install.sh rollback              # restore the most recent .bak.<ts> snapshot
 ###############################################################################
 
 ADDON_DIR=/jffs/addons/vpnroute
 SETTINGS_PREFIX=vpnroute_
-DOMAINS="$ADDON_DIR/domains.txt"
+LEGACY_DOMAINS="$ADDON_DIR/domains.txt"
 
-# Files that make up the addon (copied on install/update). domains.txt is NOT
-# here on purpose: it is user data, seeded once from domains.default.txt and then
+# Files that make up the addon (copied on install/update). domains-*.txt files
+# are NOT here on purpose: they are user data, seeded/migrated once and then
 # preserved across updates.
-ADDON_FILES="vpnroute control.sh mount-ui.sh hooks.sh install.sh vpnroute.sh vpnroute-resolve.sh webui.asp version domains.default.txt"
+ADDON_FILES="vpnroute control.sh mount-ui.sh hooks.sh install.sh vpnroute.sh vpnroute-resolve.sh slots.sh webui.asp version domains.default.txt"
 EXEC_FILES="vpnroute control.sh mount-ui.sh hooks.sh install.sh vpnroute.sh vpnroute-resolve.sh"
 
 log_msg() { logger -st vpnroute-install -p user.notice "$1"; echo "$1"; }
@@ -63,11 +63,59 @@ copy_files() {
     done
 }
 
-# Seed domains.txt from the default only if the user has none yet (preserve edits).
+# Load ALL_SLOTS (and slot_vars) from the just-copied slots.sh. Guarded: on a
+# truly fresh box this runs right after copy_files, so the file always exists
+# by the time seed/remove/migrate need it.
+load_slots() {
+    # shellcheck disable=SC1091
+    [ -f "$ADDON_DIR/slots.sh" ] && . "$ADDON_DIR/slots.sh"
+}
+
+# One-time migration: the old single-tunnel addon stored one domains.txt bound
+# to whatever vpnroute_vpnif pointed at (default tun12). Move it onto that
+# tunnel's slot file and carry over the old global enabled flag, so an
+# upgrading user's existing list keeps routing exactly as before. Idempotent:
+# a no-op once domains.txt is gone.
+migrate_legacy_domains() {
+    [ -f "$LEGACY_DOMAINS" ] || return 0
+    _target="tun12"
+    if [ "$HAVE_HELPER" = "1" ]; then
+        _legacy_vpnif="$(am_settings_get "${SETTINGS_PREFIX}vpnif" 2>/dev/null)"
+        [ -n "$_legacy_vpnif" ] && _target="$_legacy_vpnif"
+    fi
+
+    _dest="$ADDON_DIR/domains-${_target}.txt"
+    if [ ! -f "$_dest" ]; then
+        mv "$LEGACY_DOMAINS" "$_dest"
+        log_msg "Migrated legacy domains.txt -> domains-${_target}.txt"
+    else
+        log_msg "WARN: domains-${_target}.txt already exists; leaving legacy domains.txt at $LEGACY_DOMAINS for manual review"
+        return 0
+    fi
+
+    if [ "$HAVE_HELPER" = "1" ]; then
+        _legacy_enabled="$(am_settings_get "${SETTINGS_PREFIX}enabled" 2>/dev/null)"
+        [ -n "$_legacy_enabled" ] || _legacy_enabled=1
+        [ -z "$(am_settings_get "${SETTINGS_PREFIX}${_target}_enabled" 2>/dev/null)" ] && \
+            am_settings_set "${SETTINGS_PREFIX}${_target}_enabled" "$_legacy_enabled"
+        # Drop the legacy scalars this slot's resources are now derived from,
+        # so they don't linger and confuse a future reading of custom_settings.
+        am_settings_set "${SETTINGS_PREFIX}vpnif" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}tableid" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}fwmark" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}fwmark_priority" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}ipset_name" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}iptables_chain" "" 2>/dev/null
+    fi
+}
+
+# Seed domains-tun12.txt from the default only if the user has no domain file
+# for that slot yet (preserve edits / a just-migrated legacy list).
 seed_domains() {
-    if [ ! -f "$DOMAINS" ] && [ -f "$ADDON_DIR/domains.default.txt" ]; then
-        cp "$ADDON_DIR/domains.default.txt" "$DOMAINS"
-        log_msg "Seeded domains.txt from default"
+    _dest="$ADDON_DIR/domains-tun12.txt"
+    if [ ! -f "$_dest" ] && [ -f "$ADDON_DIR/domains.default.txt" ]; then
+        cp "$ADDON_DIR/domains.default.txt" "$_dest"
+        log_msg "Seeded domains-tun12.txt from default"
     fi
 }
 
@@ -76,19 +124,23 @@ seed_settings() {
     [ "$HAVE_HELPER" = "1" ] || return 0
     _seed() { [ -z "$(am_settings_get "$SETTINGS_PREFIX$1" 2>/dev/null)" ] && am_settings_set "$SETTINGS_PREFIX$1" "$2"; }
     _seed enabled 1
-    _seed vpnif tun12
     _seed srcif br0
     _seed refreshmin 3
-    _seed tableid 300
-    _seed fwmark 0x55
     _seed dns_server 127.0.0.1
+    _seed tun12_enabled 1
 }
 
 remove_settings() {
     [ "$HAVE_HELPER" = "1" ] || return 0
-    for k in enabled vpnif srcif refreshmin tableid fwmark dns_server \
-             domains_conflict domains_b64 domains_base_md5; do
-        am_settings_set "$SETTINGS_PREFIX$k" "" 2>/dev/null
+    load_slots
+    for k in enabled srcif refreshmin dns_server lanif lansubnet ipset_maxelem ipset_timeout; do
+        am_settings_set "${SETTINGS_PREFIX}$k" "" 2>/dev/null
+    done
+    for _iface in $ALL_SLOTS; do
+        am_settings_set "${SETTINGS_PREFIX}${_iface}_enabled" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}domains_${_iface}_b64" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}domains_${_iface}_base_md5" "" 2>/dev/null
+        am_settings_set "${SETTINGS_PREFIX}domains_${_iface}_conflict" "" 2>/dev/null
     done
     log_msg "Removed vpnroute_* settings"
 }
@@ -109,6 +161,8 @@ cmd_install() {
     _src="$(src_dir "$1")"
     log_msg "Installing vpnroute from $_src"
     copy_files "$_src" || return 1
+    load_slots
+    migrate_legacy_domains
     seed_domains
     seed_settings
     sh "$ADDON_DIR/hooks.sh" migrate       # drop legacy hand-wired lines
@@ -123,6 +177,8 @@ cmd_update() {
     log_msg "Updating vpnroute from $_src"
     backup_current
     copy_files "$_src" || return 1
+    load_slots
+    migrate_legacy_domains                  # only if legacy domains.txt is present
     seed_domains                            # only if missing
     seed_settings                           # only missing keys
     sh "$ADDON_DIR/hooks.sh" migrate
@@ -141,8 +197,8 @@ cmd_uninstall() {
     cru d vpnroute 2>/dev/null
     if [ "$_mode" = "purge" ]; then
         remove_settings
-        rm -f "$DOMAINS"
-        log_msg "Purged settings and domains.txt"
+        rm -f "$ADDON_DIR"/domains-*.txt "$ADDON_DIR"/.last_resolve_*
+        log_msg "Purged settings and domain lists"
     fi
     # Remove the addon dir last. cd out first: this script lives inside it (already
     # loaded into memory, so removing it mid-run is safe on Linux).

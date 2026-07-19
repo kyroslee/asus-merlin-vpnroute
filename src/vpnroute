@@ -43,10 +43,12 @@ case "$1" in
     ovpn-event)
         # Called from /jffs/scripts/openvpn-event on every OpenVPN state change.
         # OpenVPN sets $dev (interface) and $script_type (up/down) in the env. When
-        # our VPN client - or one of the source interfaces - comes UP, (re)lay the
-        # routing. This is what starts routing after a reboot: services-start runs
-        # before the VPN client connects, so the "up" event here is the real
-        # trigger. Also covers automatic recovery after a VPN reconnect.
+        # one of our ACTIVE tunnel slots - or one of the source interfaces - comes
+        # UP, (re)lay the routing. This is what starts routing after a reboot:
+        # services-start runs before the VPN client connects, so the "up" event
+        # here is the real trigger. Also covers automatic recovery after a VPN
+        # reconnect. (WireGuard slots don't fire this event; they re-apply via
+        # firewall-start/boot instead.)
         case "$script_type" in
             up|route-up) ;;
             *) exit 0 ;;
@@ -54,7 +56,7 @@ case "$1" in
         [ -f "$CONF" ] || exit 0
         # shellcheck disable=SC1090
         . "$CONF"
-        for _i in "$VPN_IF" $SRC_INTERFACES; do
+        for _i in $ACTIVE_SLOTS $SRC_INTERFACES; do
             if [ "$dev" = "$_i" ]; then
                 sh "$CONTROL" reapply
                 break
@@ -82,7 +84,7 @@ case "$1" in
         sh "$INSTALL" "$@"
         ;;
     uninstall)
-        # Optional 2nd arg 'purge' also removes settings + domains.txt.
+        # Optional 2nd arg 'purge' also removes settings + domain lists.
         sh "$INSTALL" "$@"
         ;;
     rollback)
@@ -104,7 +106,7 @@ Usage: vpnroute <command>
   hooks-remove   Remove persistence hooks
   hooks-migrate  Remove legacy hand-wired vpnroute lines superseded by the hooks
   update [SRC]   Backup + re-copy addon files, keep settings/domains
-  uninstall [purge]  Remove addon (purge also deletes settings + domains.txt)
+  uninstall [purge]  Remove addon (purge also deletes settings + domain lists)
   rollback       Restore the most recent pre-update backup
   install [SRC]  (re)install from a staged source directory
 EOF
