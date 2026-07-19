@@ -119,10 +119,17 @@ function buildTabs() {
             '<span class="vr-muted" style="margin-left:16px;">Last refresh: <span id="vr_last_' + s + '">-</span></span>' +
             '<div id="vr_conflict_' + s + '" class="vr-warn" style="display:none;">' +
             '&#9888; domains-' + s + '.txt was changed outside the WebUI since this tab loaded, so ' +
-            'your last edit was <b>not</b> saved. Re-open this tab to reload the current list, then re-apply.</div>' +
-            '<div class="vr-muted" style="margin:8px 0 4px 0;">one domain per line; lines starting with # are comments</div>' +
-            '<textarea id="vr_in_domains_' + s + '" class="vr-textarea" spellcheck="false" autocorrect="off" autocapitalize="off" wrap="off"></textarea>';
+            'your last edit was <b>not</b> saved. Click "reload list" below, then re-apply.</div>' +
+            '<div class="vr-muted" style="margin:8px 0 4px 0;">' +
+            'one domain per line; lines starting with # are comments &mdash; ' +
+            '<a href="javascript:void(0)" id="vr_reload_' + s + '">reload list from router</a>' +
+            ' <span id="vr_loadstate_' + s + '" class="vr-muted"></span></div>' +
+            '<textarea id="vr_in_domains_' + s + '" class="vr-textarea" spellcheck="false" autocorrect="off" autocapitalize="off" wrap="off" disabled placeholder="Loading current domain list..."></textarea>';
         panels.appendChild(panel);
+
+        document.getElementById('vr_reload_' + s).onclick = (function(iface) {
+            return function() { loadDomains(iface, true); };
+        })(s);
     });
 }
 
@@ -159,29 +166,48 @@ function initial() {
     setInterval(refreshStatus, 5000);
 }
 
-// Load one tunnel's domain list ONCE per tab-open (its own fetch, not the 5s
-// loop) so the refresh never clobbers in-progress edits. Served as JSON with a
-// base64 payload because ASUS httpd redirects .txt requests to a login page;
-// .json is served fine. The md5 loaded here is the optimistic-lock baseline
-// sent back on Apply.
-function loadDomains(iface) {
+// Load one tunnel's domain list. Normally fires ONCE per tab-open (its own
+// fetch, not the 5s loop) so the refresh never clobbers in-progress edits;
+// pass force=true (the "reload list from router" link) to re-fetch on demand,
+// e.g. to confirm what the router actually has without a full page reload.
+// Served as JSON with a base64 payload because ASUS httpd redirects .txt
+// requests to a login page; .json is served fine. The md5 loaded here is the
+// optimistic-lock baseline sent back on Apply.
+function loadDomains(iface, force) {
+    if (slotState[iface].loaded && !force) return;
+    var ta = document.getElementById('vr_in_domains_' + iface);
+    var state = document.getElementById('vr_loadstate_' + iface);
+    ta.disabled = true;
+    if (state) state.textContent = '(loading...)';
     $.ajax({
         url: '/user/vpnroute_domains_' + iface + '.json?t=' + new Date().getTime(),
         dataType: 'json',
         cache: false,
         success: function(d) {
             try {
-                document.getElementById('vr_in_domains_' + iface).value =
-                    d.b64 ? decodeURIComponent(escape(atob(d.b64))) : '';
+                ta.value = d.b64 ? decodeURIComponent(escape(atob(d.b64))) : '';
             } catch (e) {
-                document.getElementById('vr_in_domains_' + iface).value = '# failed to decode domain list';
+                ta.value = '# failed to decode domain list (base64/UTF-8 decode error)';
             }
+            ta.disabled = false;
+            if (state) state.textContent = '(loaded ' + new Date().toLocaleTimeString() + ', md5 ' + (d.md5 || '-').slice(0, 8) + ')';
             if (d.md5) slotState[iface].baseMd5 = d.md5;
             slotState[iface].loaded = true;
         },
-        error: function() {
-            document.getElementById('vr_in_domains_' + iface).value =
-                '# domain list not published yet - enable this tunnel and click Apply once to publish it.';
+        error: function(jqXHR, textStatus) {
+            // Fetch failed (e.g. nothing published yet for a brand-new slot,
+            // or a genuine network/auth error). Still mark loaded + re-enable:
+            // without this, anything the user types here would silently never
+            // be submitted on Apply, since Apply only sends a slot's edit when
+            // slotState[s].loaded is true. Surface the real status/textStatus
+            // instead of a generic message, so a recurring failure is
+            // diagnosable instead of just "looks stale".
+            ta.value = '# could not load domain list (' + textStatus + ', HTTP ' + jqXHR.status + ').\n' +
+                '# You can still type a new list here and click Apply - it will be submitted.\n' +
+                '# Click "reload list from router" above to try fetching again.';
+            ta.disabled = false;
+            if (state) state.textContent = '(load failed: ' + textStatus + '/' + jqXHR.status + ')';
+            slotState[iface].loaded = true;
         }
     });
 }

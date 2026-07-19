@@ -314,6 +314,17 @@ cmd_apply() {
     # shellcheck disable=SC1090
     . "$CONF"
 
+    # Publish the just-saved domain lists (+ conf-derived scalars) RIGHT AWAY,
+    # before the engine/resolve steps below. sh "$RESOLVE" runs one nslookup
+    # per domain across EVERY active slot, which with multiple enabled tunnels
+    # can take much longer than the WebUI's ~12s auto-reload - if publishing
+    # waited until after that, the WebUI's domain-list textarea would keep
+    # showing the previous saved state (not stale data, just not-yet-published)
+    # for however long resolution takes. ipset_count/last_update below still
+    # reflect the old state at this point; the write_status call at the end
+    # refreshes those once resolution actually finishes.
+    write_status
+
     # Lay routes or tear down according to ENABLED (engine decides per slot)
     sh "$ENGINE"
 
